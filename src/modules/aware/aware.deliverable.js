@@ -29,6 +29,7 @@ import {
   SEGMENT_BY_PROY,
   CLARO_IVR_NUMBER,
   DID_BY_CDR_CALL_ID,
+  CDR_DIDS_BY_PROY,
 } from './aware.db.js';
 import { cached } from './aware.cache.js';
 import { db } from '../../db/knex.js'; // MySQL — sólo para el DID (retell_calls)
@@ -65,7 +66,7 @@ import {
    siempre el patrón `YYYY/MM/DD/Q-{telefono}-{uniqueid}` (verificado 100% en
    200 filas con el campo lleno), así que se reconstruye como respaldo cuando
    la columna viene vacía. Reportado 2026-09-15 junto con el bug de arriba. */
-const DELIV_LATERAL = `
+const delivLateral = () => `
   LEFT JOIN LATERAL (
     SELECT r.registro_llamada_id AS rid,
            r.proyecto_id AS h_proy,
@@ -106,15 +107,16 @@ const DELIV_LATERAL = `
     LIMIT 1
   ) h ON true
   LEFT JOIN tipo_contacto tc ON tc.nomenclatura_id = h.nom
-  -- DID real por llamada (Hogar, ~99% de cobertura, se transfiera o no —
-  -- ver HOGAR_CDR_DIDS/DID_BY_CDR_CALL_ID en aware.db.js, 2026-09-29).
+  -- DID real por llamada (Hogar y TyT, ~100% de cobertura, se transfiera o
+  -- no — ver DID_LINES/DID_BY_CDR_CALL_ID en aware.db.js).
   LEFT JOIN LATERAL (
     SELECT cc.call_id AS did_raw
     FROM cdr_custom cc
-    WHERE v.proyecto_id = 12
-      AND cc.telefono = v.telefono
+    WHERE cc.telefono = v.telefono
       AND cc.fecha = v.fecha
-      AND cc.call_id = ANY(ARRAY['011576019196235','011576019142515'])
+      AND cc.call_id = ANY(CASE WHEN v.proyecto_id = 12
+                                THEN ARRAY[${CDR_DIDS_BY_PROY[12].map((d) => `'${d}'`).join(',')}]
+                                ELSE ARRAY[${CDR_DIDS_BY_PROY[13].map((d) => `'${d}'`).join(',')}] END)
     ORDER BY ABS(EXTRACT(EPOCH FROM (cc.hora - v.hora)))
     LIMIT 1
   ) cdr ON true`;
@@ -133,7 +135,7 @@ const VENTAS = ['si', 'no'];
  * Listado del entregable — versión híbrida (2026-10-20): hoy sale de Aware en
  * vivo, antes de hoy del espejo MySQL (misma lógica que el resto del módulo,
  * ver aware.hybrid.js). Se trae el rango completo, se arma cada fila en JS
- * (buildDeliverableRows, reemplaza DELIV_LATERAL), se filtra/ordena/pagina en
+ * (buildDeliverableRows, reemplaza delivLateral), se filtra/ordena/pagina en
  * JS (deliverableRowMatches reemplaza extraConds) y, solo para las filas de
  * la página pedida, se completan turnos/transcripción pidiéndolos a Aware
  * (fetchTranscriptMeta — el espejo no guarda transcript_object).
@@ -354,7 +356,7 @@ export async function getDeliverableCall(callId) {
             h.rid, h.h_proy, h.asesor, h.time_tmo, h.time_speaking, h.rl_audiofile, h.nom, h.rl_uniqueid, h.motivo_rechazo, h.dc_accesos, h.dc_tv_voz, h.dc_adicionales, h.dc_terminales, h.dc_tecnologia, h.dc_claro_up, cdr.did_raw,
             tc.nomenclatura_nombre AS tc_nombre, tc.contacto_efectivo AS tc_efectivo
      FROM v_voicebot_result v
-     ${DELIV_LATERAL}
+     ${delivLateral()}
      WHERE v.call_id = $1 AND v.proyecto_id = ANY($2::int[])
      LIMIT 1`,
     [callId, BOT_PROY_IDS]

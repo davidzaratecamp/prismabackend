@@ -3,6 +3,7 @@ import { env } from './config/env.js';
 import { db } from './db/knex.js';
 import { isAwareConfigured } from './modules/aware/aware.db.js';
 import { runAwareMirrorSync } from './modules/aware/aware.mirror.js';
+import { loadDidRegistry } from './modules/aware/aware.dids.js';
 
 const app = createApp();
 
@@ -33,6 +34,9 @@ async function start() {
   try {
     await db.raw('select 1');
     console.log('Conexión a MySQL OK');
+    // DID de Claro detectados en corridas anteriores (si Claro cambió algún
+    // número, se usan desde el arranque sin esperar el próximo sync).
+    await loadDidRegistry();
   } catch (err) {
     console.error('No se pudo conectar a MySQL:', err.message);
     process.exit(1);

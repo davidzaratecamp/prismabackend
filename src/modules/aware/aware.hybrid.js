@@ -20,11 +20,13 @@
  */
 import {
   awareQuery,
-  HOGAR_CDR_DIDS,
+  ALL_CDR_DIDS,
+  CDR_DIDS_BY_PROY,
   DID_BY_CDR_CALL_ID,
   DID_BY_QUEUE,
   DID_BY_QUEUE_CDR,
   DID_PRIMARY_BY_PROY,
+  DID_LABELS,
 } from './aware.db.js';
 import { db } from '../../db/knex.js';
 import { cached } from './aware.cache.js';
@@ -755,7 +757,7 @@ export function aggregateHumanStats(vRows, registroIndex, queueIndex = null, inP
   };
 }
 
-/* ───────────────────────── cdr_custom (DID real por llamada, Hogar) ───────────────────────── */
+/* ───────────────────────── cdr_custom (DID real por llamada, Hogar y TyT) ───────────────────────── */
 
 function timeToSeconds(hhmmss) {
   if (!hhmmss) return null;
@@ -768,24 +770,23 @@ async function fetchCdrLive(from, to) {
     `SELECT telefono, fecha, hora, call_id
      FROM cdr_custom
      WHERE fecha BETWEEN $1 AND $2 AND call_id = ANY($3::text[])`,
-    [from, to, HOGAR_CDR_DIDS]
+    [from, to, ALL_CDR_DIDS]
   );
 }
 
 async function fetchCdrMirror(from, to) {
-  // El espejo trae Hogar+TyT (HOGAR_TYT_DIDS en aware.mirror.js), pero esta
-  // consulta es solo para el match de Hogar — hay que acotar igual que el
-  // SQL original (cc.call_id = ANY(HOGAR_CDR_DIDS)) o un teléfono que haya
-  // llamado también a una línea de TyT el mismo día contamina el candidato
-  // más cercano (bug real encontrado 2026-10-20 al verificar contra Aware:
-  // 7 llamadas de Hogar caían en el DID equivocado por esto).
+  // Trae los DID de Hogar y de TyT; buildCdrMatchIndex los separa por
+  // campaña — un teléfono que llamó también a una línea de la otra campaña el
+  // mismo día no debe contaminar el candidato más cercano (bug real
+  // encontrado 2026-10-20 al verificar contra Aware: 7 llamadas de Hogar
+  // caían en el DID equivocado por esto).
   return db('aware_mirror_cdr_custom')
     .select('telefono', 'fecha', 'hora', 'call_id')
     .whereBetween('fecha', [from, to])
-    .whereIn('call_id', HOGAR_CDR_DIDS);
+    .whereIn('call_id', ALL_CDR_DIDS);
 }
 
-/** Filas crudas de cdr_custom (Hogar) para el rango, Aware (hoy) + espejo (resto). */
+/** Filas crudas de cdr_custom (Hogar y TyT) para el rango, Aware (hoy) + espejo (resto). */
 export async function fetchCdrRows(from, to) {
   return cached(fetchKey('cdr', from, to), FETCH_TTL_MS, async () => {
     const { hist, live } = splitRange(from, to);
@@ -814,10 +815,7 @@ export async function fetchCdrRows(from, to) {
  * colgó en espera (verificado 2026-10-23 TyT: 9 de 40 "sin tipificar" eran
  * ABANDON). */
 const QUEUE_ATTENDED_STATUS = ['COMPLETECALLER', 'COMPLETEAGENT'];
-const QUEUE_DIDS_BY_BOT = {
-  12: HOGAR_CDR_DIDS,
-  13: ['011576019184507', '011576019193216'],
-};
+const QUEUE_DIDS_BY_BOT = CDR_DIDS_BY_PROY;
 const BOT_BY_QUEUE_DID = Object.fromEntries(
   Object.entries(QUEUE_DIDS_BY_BOT).flatMap(([bot, dids]) => dids.map((d) => [d, Number(bot)]))
 );
@@ -998,12 +996,15 @@ export function transferOutcome(v, registroIndex, queueIndex, inProgressCtx = nu
   };
 }
 
-/** Índice telefono+fecha → candidatos de cdr_custom, para replicar el LATERAL
- *  que toma la fila con la hora más cercana (ABS(EXTRACT(EPOCH FROM ...))). */
+/** Índice campaña+telefono+fecha → candidatos de cdr_custom, para replicar el
+ *  LATERAL que toma la fila con la hora más cercana (ABS(EXTRACT(EPOCH FROM ...))).
+ *  La campaña sale del DID (DID_BY_CDR_CALL_ID). */
 export function buildCdrMatchIndex(cdrRows) {
   const map = new Map();
   for (const c of cdrRows) {
-    const k = `${c.telefono}|${c.fecha}`;
+    const proy = DID_BY_CDR_CALL_ID[c.call_id]?.proyecto_id;
+    if (!proy) continue;
+    const k = `${proy}|${c.telefono}|${c.fecha}`;
     let arr = map.get(k);
     if (!arr) {
       arr = [];
@@ -1015,9 +1016,9 @@ export function buildCdrMatchIndex(cdrRows) {
 }
 
 /** Candidato de cdr_custom con la hora más cercana a vRow.hora (misma
- *  telefono+fecha) — null si no hay ninguno. */
+ *  campaña+telefono+fecha) — null si no hay ninguno. */
 export function matchCdr(vRow, index) {
-  const arr = index.get(`${vRow.telefono}|${vRow.fecha}`);
+  const arr = index.get(`${vRow.proyecto_id}|${vRow.telefono}|${vRow.fecha}`);
   if (!arr || !arr.length) return null;
   const vSec = timeToSeconds(vRow.hora);
   let best = null;
@@ -1033,19 +1034,17 @@ export function matchCdr(vRow, index) {
 }
 
 /**
- * getDidBreakdown — llamadas/transferencias por DID. Hogar vía cdr_custom
- * (casi exacto); TyT y el resto de Hogar caen al heurístico de cola humana
- * (matchHuman, igual que el funnel) o al DID principal de la campaña.
+ * getDidBreakdown — llamadas/transferencias por DID. Hogar y TyT vía
+ * cdr_custom (casi exacto); lo que no tiene registro en la central cae al
+ * heurístico de cola humana (matchHuman, igual que el funnel) o al DID
+ * principal de la campaña.
  */
 export function aggregateDidBreakdown(vRows, registroIndex, cdrIndex, queueIndex = null) {
   const buckets = new Map();
   let exactos = 0;
   for (const v of vRows) {
-    let cdrHit = null;
-    if (v.proyecto_id === 12) {
-      const cand = matchCdr(v, cdrIndex);
-      cdrHit = cand ? DID_BY_CDR_CALL_ID[cand.call_id] || null : null;
-    }
+    const cand = matchCdr(v, cdrIndex);
+    const cdrHit = cand ? DID_BY_CDR_CALL_ID[cand.call_id] || null : null;
     let hProy = null;
     let queueHit = null;
     if (v.hangup_reason === 'call_transfer') {
@@ -1072,6 +1071,7 @@ export function aggregateDidBreakdown(vRows, registroIndex, cdrIndex, queueIndex
       .map((e) => ({
         did: e.did,
         cola: e.cola,
+        label: DID_LABELS[e.did] ?? null,
         calls: e.calls,
         transfers: e.transfers,
         call_share: rate(e.calls, total),
@@ -1079,7 +1079,7 @@ export function aggregateDidBreakdown(vRows, registroIndex, cdrIndex, queueIndex
       })),
     approximate: exactos < total,
     exact_rate: rate(exactos, total),
-    note: 'Hogar: DID exacto vía cdr_custom para casi todas las llamadas (transferidas o no). TyT: exacto solo si hubo transferencia atendida por una cola humana; el resto cae al DID principal de la campaña.',
+    note: 'DID exacto vía cdr_custom (registro de la central) para casi todas las llamadas de Hogar y TyT, transferidas o no; lo que no tiene registro cae al DID de la cola humana o al principal de la campaña.',
   };
 }
 
@@ -1426,7 +1426,7 @@ export function buildDeliverableRows(
     const hm = isTransfer ? matchHuman(v, registroIndex) : null;
     const o = isTransfer ? transferOutcome(v, registroIndex, queueIndex, inProgressCtx) : null;
     const qCand = o && o.untyped ? findQueueAnswered(v, queueIndex) : null;
-    const cdrCand = v.proyecto_id === 12 ? matchCdr(v, cdrIndex) : null;
+    const cdrCand = matchCdr(v, cdrIndex);
     const tipoInfo = hm && hm.nom ? tipoContactoMap.get(hm.nom) : null;
     const ca = v.call_analysis || {};
     out.push({

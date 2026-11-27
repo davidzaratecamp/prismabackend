@@ -12,7 +12,8 @@
  * esté caído es una fase aparte, no implementada todavía.
  */
 import { db } from '../../db/knex.js';
-import { awareQuery } from './aware.db.js';
+import { awareQuery, ALL_CDR_DIDS } from './aware.db.js';
+import { refreshDidRegistry } from './aware.dids.js';
 
 const CHUNK = 2000;
 // registro_llamada trae `json_data` (jsonb) — verificado 2026-10-19 que ese
@@ -22,7 +23,9 @@ const CHUNK = 2000;
 // v_voicebot_result, este campo SÍ hace falta (motivo_rechazo_texto y
 // datos_contacto alimentan el árbol de tipificación completo).
 const REGISTRO_CHUNK = 300;
-const HOGAR_TYT_DIDS = ['011576019196235', '011576019142515', '011576019184507', '011576019193216'];
+// Los DID de Hogar/TyT: se detectan solos (aware.dids.js) y este arreglo se
+// actualiza en sitio, así que el sync siempre copia los números vigentes.
+const HOGAR_TYT_DIDS = ALL_CDR_DIDS;
 
 function toJson(v) {
   return v == null ? null : JSON.stringify(v);
@@ -263,15 +266,17 @@ async function upsertRegistroLlamada(rows) {
     .merge();
 }
 
-/* ───────────────────────── cdr_custom (solo los 4 DID de Hogar/TyT) ─────────────────────────
+/* ───────────────────────── cdr_custom (solo los DID de Hogar/TyT) ─────────────────────────
  * id secuencial — keyset puro, con un pequeño solape hacia atrás por si un
- * insert llegó con id fuera de orden por timing de transacción. */
-export async function syncCdrCustom({ full = false } = {}) {
+ * insert llegó con id fuera de orden por timing de transacción.
+ * `fromId` re-lee desde ese id (backfill acotado, p. ej. al sumar DID nuevos
+ * cuyas filas ya quedaron por debajo del marcador). */
+export async function syncCdrCustom({ full = false, fromId = null } = {}) {
   const resource = 'cdr_custom';
   await markRunning(resource);
   try {
-    const marker = full ? null : await getMarker(resource);
-    const lastMaxId = marker ? Math.max(0, Number(marker) - 500) : 0;
+    const marker = full || fromId != null ? null : await getMarker(resource);
+    const lastMaxId = fromId != null ? Math.max(0, Number(fromId)) : marker ? Math.max(0, Number(marker) - 500) : 0;
 
     let processed = 0;
     let maxId = lastMaxId;
@@ -414,6 +419,11 @@ export async function runAwareMirrorSync({ full = false } = {}) {
   results.tipo_contacto = await syncTipoContacto().catch((e) => ({ error: String(e.message || e) }));
   results.voicebot_result = await syncVoicebotResult({ full }).catch((e) => ({ error: String(e.message || e) }));
   results.registro_llamada = await syncRegistroLlamada({ full }).catch((e) => ({ error: String(e.message || e) }));
+  // Antes de copiar cdr_custom: si Claro cambió un número, el DID nuevo entra
+  // a la lista (y se recupera su histórico) en esta misma corrida.
+  results.dids = await refreshDidRegistry({ backfill: (fromId) => syncCdrCustom({ fromId }) }).catch((e) => ({
+    error: String(e.message || e),
+  }));
   results.cdr_custom = await syncCdrCustom({ full }).catch((e) => ({ error: String(e.message || e) }));
   results.abandono = await syncAbandono({ full }).catch((e) => ({ error: String(e.message || e) }));
   return results;
