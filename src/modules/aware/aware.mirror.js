@@ -14,6 +14,7 @@
 import { db } from '../../db/knex.js';
 import { awareQuery, ALL_CDR_DIDS } from './aware.db.js';
 import { refreshDidRegistry } from './aware.dids.js';
+import { syncSofiaLogs } from './aware.sofialogs.js';
 
 const CHUNK = 2000;
 // registro_llamada trae `json_data` (jsonb) — verificado 2026-10-19 que ese
@@ -426,6 +427,7 @@ export async function runAwareMirrorSync({ full = false } = {}) {
   }));
   results.cdr_custom = await syncCdrCustom({ full }).catch((e) => ({ error: String(e.message || e) }));
   results.abandono = await syncAbandono({ full }).catch((e) => ({ error: String(e.message || e) }));
+  results.sofia_logs = await syncSofiaLogs().catch((e) => ({ error: String(e.message || e) }));
   return results;
 }
 
