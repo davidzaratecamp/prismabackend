@@ -135,7 +135,8 @@ export async function syncSofiaLogs() {
       `SELECT call_id, proyecto_id, fecha::text AS fecha, hora::text AS hora,
               hangup_reason, duracion, call_analysis, telefono, transcript_object
        FROM v_voicebot_result
-       WHERE proyecto_id IN (12, 13) AND fecha = $1::date AND call_id IS NOT NULL`,
+       WHERE proyecto_id IN (12, 13) AND fecha = $1::date AND call_id IS NOT NULL
+         AND hangup_reason IS NOT NULL`, // solo llamadas terminadas
       [day]
     );
     const built = rows.filter((r) => r.hora).map(buildSofiaLogs);
