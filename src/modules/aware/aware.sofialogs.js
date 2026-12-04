@@ -51,6 +51,8 @@ function localTs(fecha, hora, plusSec = 0) {
   return d.toISOString().replace('T', ' ').slice(0, 23);
 }
 
+/** Recorta al tamaño de la columna (TELEFONO de Retell a veces trae texto libre). */
+const cut = (v, n) => (v == null || v === '' ? null : String(v).slice(0, n));
 const parse = (v) => (typeof v === 'string' ? JSON.parse(v) : v);
 
 export function buildSofiaLogs(r) {
@@ -67,7 +69,7 @@ export function buildSofiaLogs(r) {
 
   const accion =
     firstUserIdx >= 0 ? 'permanecio' : r.hangup_reason === 'user_hangup' ? 'colgo_durante_aviso' : 'sin_respuesta';
-  const tipificacion = cad.CODIGO_TIPIFICACIONIA || null;
+  const tipificacion = cut(cad.CODIGO_TIPIFICACIONIA, 64);
 
   const eventos = [{ evento: 'inicio_llamada', detalle: `Entra la llamada a ${AGENTE[r.proyecto_id]}` }];
   if (firstAgent) eventos.push({ evento: 'aviso_saludo', detalle: firstAgent.content.trim() });
@@ -87,14 +89,14 @@ export function buildSofiaLogs(r) {
       evento: 'aviso_tratamiento_datos',
       nombre_ia: nombreIa,
       proyecto_id: r.proyecto_id,
-      telefono_origen: r.telefono || null,
+      telefono_origen: cut(r.telefono, 32),
       fecha_hora_aviso: inicio,
       texto_aviso: firstAgent?.content.trim() || null,
       aviso_menciona_datos: RX_DATOS.test(firstAgent?.content || ''),
       accion_cliente: accion,
       regla_accion: REGLA[accion],
       fin_llamada: fin,
-      hangup_reason: r.hangup_reason || null,
+      hangup_reason: cut(r.hangup_reason, 64),
     },
     interaction: {
       call_id: r.call_id,
@@ -105,11 +107,11 @@ export function buildSofiaLogs(r) {
       fin,
       duracion_s: r.duracion != null ? Number(r.duracion) : null,
       eventos: JSON.stringify(eventos.map((e, i) => ({ orden: i + 1, ...e }))),
-      resultado: r.hangup_reason || null,
+      resultado: cut(r.hangup_reason, 64),
       tipificacion,
-      nombre_capturado: cad.NOMBRE || cad.NOMBRE_CLIENTE || null,
-      telefono_capturado: cad.TELEFONO || null,
-      telefono_origen: r.telefono || null,
+      nombre_capturado: cut(cad.NOMBRE || cad.NOMBRE_CLIENTE, 255),
+      telefono_capturado: cut(cad.TELEFONO, 32),
+      telefono_origen: cut(r.telefono, 32),
       turnos_ia: turnosIa,
       turnos_cliente: turnosCliente,
     },
